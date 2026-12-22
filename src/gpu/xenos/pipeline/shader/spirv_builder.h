@@ -32,6 +32,8 @@ class SPIRVBuilder : public spv::Builder {
 
   using spv::Builder::createSelectionMerge;
 
+  void SetAllowContraction(bool allow_contraction) { allow_contraction_ = allow_contraction; }
+
   spv::Id CreateQuadOp(spv::Op op_code, spv::Id type_id, spv::Id operand1, spv::Id operand2,
                        spv::Id operand3, spv::Id operand4);
 
@@ -133,6 +135,9 @@ class SPIRVBuilder : public spv::Builder {
 
     Branch current_branch_ = Branch::kSelection;
   };
+
+ private:
+  bool allow_contraction_ = false;
 };
 
 }  // namespace rex::gpu

@@ -12,6 +12,7 @@
 
 #include <string>
 
+#include <rex/platform.h>
 #include <rex/setting.h>
 #include <rex/types.h>
 
@@ -106,6 +107,9 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, direct_host_resolve, true,
               "Resolve from host render targets to shared memory when possible");
   REX_SETTING(bool, texture_3d_to_2d, true, "Sample 3D textures as 2D textures");
+  REX_SETTING(std::string, no_contraction, REX_PLATFORM_MAC ? "vertex" : "all",
+              "Shader stages that emit SPIR-V NoContraction (all, vertex, none)",
+              Allowed("all", "vertex", "none"), kRequiresRestart);
 
  protected:
   XenosSettings() : SettingOwner("gpu.xenos") {}

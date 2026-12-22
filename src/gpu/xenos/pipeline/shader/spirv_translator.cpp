@@ -171,6 +171,10 @@ u32 SPIRVShaderTranslator::GetModificationRegisterCount() const {
 void SPIRVShaderTranslator::StartTranslation() {
   builder_ = std::make_unique<SPIRVBuilder>(features_.spirv_version, (kSPIRVMagicToolID << 16) | 1,
                                             nullptr);
+  if ((IsPixelShader() && features_.allow_pixel_contraction) ||
+      (IsVertexShader() && features_.allow_vertex_contraction)) {
+    builder_->SetAllowContraction(true);
+  }
 
   builder_->addCapability(IsSPIRVTessEvalShader() ? spv::CapabilityTessellation
                                                   : spv::CapabilityShader);

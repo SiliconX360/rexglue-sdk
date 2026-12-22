@@ -83,8 +83,16 @@ VulkanPipelineCache::~VulkanPipelineCache() {
 }
 
 std::unique_ptr<SPIRVShaderTranslator> VulkanPipelineCache::CreateShaderTranslator() const {
+  SPIRVShaderTranslator::Features features(command_processor_.GetVulkanDevice());
+  const std::string& no_contraction = command_processor_.GetXenosSettings().no_contraction.Get();
+  if (no_contraction == "vertex") {
+    features.allow_pixel_contraction = true;
+  } else if (no_contraction == "none") {
+    features.allow_pixel_contraction = true;
+    features.allow_vertex_contraction = true;
+  }
   return std::make_unique<SPIRVShaderTranslator>(
-      SPIRVShaderTranslator::Features(command_processor_.GetVulkanDevice()),
+      features,
       render_target_cache_.IsMSAA2xAttachmentsSupported(),
       render_target_cache_.IsMSAA2xNoAttachmentsSupported(),
       render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock,
