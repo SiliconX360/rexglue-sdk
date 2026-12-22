@@ -25,14 +25,40 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
                                              size_t initial_size)
     : command_processor_(command_processor) {
   command_stream_.Reserve(initial_size);
+  render_pass_stream_.Reserve(initial_size / 4);
 }
 
 void DeferredCommandBuffer::Reset() {
   command_stream_.Clear();
+  render_pass_stream_.Clear();
+  recording_render_pass_ = false;
+}
+
+void DeferredCommandBuffer::BeginRenderPassStream() {
+  REX_ASSERT(!recording_render_pass_);
+  REX_ASSERT(render_pass_stream_.Size() == 0);
+  recording_render_pass_ = true;
+}
+
+void DeferredCommandBuffer::EndRenderPassStream() {
+  if (!recording_render_pass_) {
+    return;
+  }
+  command_stream_.AppendFrom(render_pass_stream_);
+  recording_render_pass_ = false;
+}
+
+void DeferredCommandBuffer::AppendFrom(DeferredCommandBuffer& other) {
+  REX_ASSERT(!other.recording_render_pass_);
+  REX_ASSERT(other.render_pass_stream_.Size() == 0);
+  (recording_render_pass_ ? render_pass_stream_ : command_stream_)
+      .AppendFrom(other.command_stream_);
 }
 
 void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
   REX_PROFILE_SCOPE("gpu");
+  REX_ASSERT(!recording_render_pass_);
+  REX_ASSERT(render_pass_stream_.Size() == 0);
 
   const gpu::vulkan::VulkanDevice::Functions& dfn =
       command_processor_.GetVulkanDevice()->GetFunctions();
@@ -409,7 +435,8 @@ void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering
 }
 
 void* DeferredCommandBuffer::WriteCommand(Command command, size_t arguments_size_bytes) {
-  return command_stream_.Write(command, arguments_size_bytes);
+  return (recording_render_pass_ ? render_pass_stream_ : command_stream_)
+      .Write(command, arguments_size_bytes);
 }
 
 }  // namespace rex::gpu::vulkan

@@ -42,6 +42,14 @@ class DeferredStream {
   /** Discards every command and keeps the capacity. */
   void Clear() { stream_.clear(); }
 
+  /** Appends every command from `other` into this stream and clears `other`. */
+  void AppendFrom(DeferredStream& other) {
+    if (!other.stream_.empty()) {
+      stream_.insert(stream_.end(), other.stream_.begin(), other.stream_.end());
+      other.stream_.clear();
+    }
+  }
+
   const uintmax_t* Data() const { return stream_.data(); }
 
   size_t Size() const { return stream_.size(); }

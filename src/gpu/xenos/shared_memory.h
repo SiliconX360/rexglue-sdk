@@ -145,6 +145,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   IPhysicalMemory& GetMemory() const { return physical_memory_; }
 
   u32 GetPageSizeLog2() const { return page_size_log2_; }
+  u32 GetPageCount() const { return kBufferSize >> page_size_log2_; }
 
   u32 GetHostGPUMemorySparseGranularityLog2() const {
     return host_gpu_memory_sparse_granularity_log2_;
@@ -174,6 +175,12 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    * @param upload_page_ranges The page ranges as start and count pairs.
    */
   virtual bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) = 0;
+
+  /** Called after RequestRange / RequestRanges succeeds for a non-empty guest byte range. */
+  virtual void OnRangeRequested(u32 start, u32 length) {
+    (void)start;
+    (void)length;
+  }
 
  private:
   IPhysicalMemory& physical_memory_;

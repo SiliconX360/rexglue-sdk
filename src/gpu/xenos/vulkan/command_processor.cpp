@@ -2942,17 +2942,19 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
   }
 
   if (in_render_pass_) {
-    if (use_dynamic_rendering) {
-      deferred_command_buffer_.CmdVkEndRendering();
-    } else {
-      deferred_command_buffer_.CmdVkEndRenderPass();
-    }
-    in_render_pass_ = false;
+    EndRenderPass();
   }
 
   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
   current_framebuffer_ = framebuffer;
   current_transfer_dest_view_ = VK_NULL_HANDLE;
+
+  ++render_pass_stamp_;
+  render_pass_used_memexport_ = false;
+  render_pass_vfetch_stamped_[0] = 0;
+  render_pass_vfetch_stamped_[1] = 0;
+  deferred_command_buffer_.BeginRenderPassStream();
+  in_render_pass_ = true;
 
   if (use_dynamic_rendering) {
     VkRenderingAttachmentInfo color_attachments[xenos::kMaxColorRenderTargets];
@@ -2993,7 +2995,6 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
                                                   VK_SUBPASS_CONTENTS_INLINE);
   }
   REX_PERF_INC("render_passes_begun");
-  in_render_pass_ = true;
 }
 
 void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
@@ -3017,17 +3018,19 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
   }
 
   if (in_render_pass_) {
-    if (use_dynamic_rendering) {
-      deferred_command_buffer_.CmdVkEndRendering();
-    } else {
-      deferred_command_buffer_.CmdVkEndRenderPass();
-    }
-    in_render_pass_ = false;
+    EndRenderPass();
   }
 
   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
   current_framebuffer_ = framebuffer;
   current_transfer_dest_view_ = transfer_dest_view;
+
+  ++render_pass_stamp_;
+  render_pass_used_memexport_ = false;
+  render_pass_vfetch_stamped_[0] = 0;
+  render_pass_vfetch_stamped_[1] = 0;
+  deferred_command_buffer_.BeginRenderPassStream();
+  in_render_pass_ = true;
 
   if (use_dynamic_rendering) {
     VkRenderingAttachmentInfo color_attachment = {};
@@ -3088,7 +3091,6 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
                                                   VK_SUBPASS_CONTENTS_INLINE);
   }
   REX_PERF_INC("render_passes_begun");
-  in_render_pass_ = true;
 }
 
 void VulkanCommandProcessor::EndRenderPass() {
@@ -3102,10 +3104,14 @@ void VulkanCommandProcessor::EndRenderPass() {
   } else {
     deferred_command_buffer_.CmdVkEndRenderPass();
   }
+  deferred_command_buffer_.EndRenderPassStream();
   current_render_pass_ = VK_NULL_HANDLE;
   current_framebuffer_ = nullptr;
   current_transfer_dest_view_ = VK_NULL_HANDLE;
   in_render_pass_ = false;
+  render_pass_used_memexport_ = false;
+  render_pass_vfetch_stamped_[0] = 0;
+  render_pass_vfetch_stamped_[1] = 0;
 }
 
 VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
@@ -3854,9 +3860,46 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   }
 
   // Barriers submit after all commands that may dispatch or copy, then the render pass resumes.
+  const u64 rp_stamp_before = render_pass_stamp_;
   SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       render_target_cache_->GetLastUpdateRenderPass(),
       render_target_cache_->GetLastUpdateFramebuffer());
+
+  if (in_render_pass_) {
+    const bool entered_new_render_pass = render_pass_stamp_ != rp_stamp_before;
+    if (entered_new_render_pass) {
+      for (const auto& range : draw_request_ranges_) {
+        shared_memory_->MarkRangeUsedInRenderPass(range.first, range.second);
+      }
+      if (primitive_processing_result.index_buffer_type ==
+          PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) {
+        u32 index_bytes =
+            primitive_processing_result.host_draw_vertex_count *
+            (primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
+                 ? static_cast<u32>(sizeof(u16))
+                 : static_cast<u32>(sizeof(u32)));
+        shared_memory_->MarkRangeUsedInRenderPass(primitive_processing_result.guest_index_base,
+                                                  index_bytes);
+      }
+    }
+    render_pass_vfetch_stamped_[0] |= vfetch_gathered[0];
+    render_pass_vfetch_stamped_[1] |= vfetch_gathered[1];
+    for (u32 i = 0; i < 3; ++i) {
+      u32 bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+      u32 j;
+      while (rex::bit_scan_forward(bits_remaining, &j)) {
+        bits_remaining &= ~(static_cast<u32>(1) << j);
+        u32 index = i * 32 + j;
+        u64 bit = static_cast<u64>(1) << (index & 63);
+        if (render_pass_vfetch_stamped_[index >> 6] & bit) {
+          continue;
+        }
+        xenos::VertexFetch fetch = regs.GetVertexFetch(index);
+        shared_memory_->MarkRangeUsedInRenderPass(fetch.address << 2, fetch.size << 2);
+        render_pass_vfetch_stamped_[index >> 6] |= bit;
+      }
+    }
+  }
 
   if (primitive_processing_result.index_buffer_type ==
           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
@@ -4969,6 +5012,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     current_framebuffer_ = nullptr;
     current_transfer_dest_view_ = VK_NULL_HANDLE;
     in_render_pass_ = false;
+    render_pass_used_memexport_ = false;
+    render_pass_vfetch_stamped_[0] = 0;
+    render_pass_vfetch_stamped_[1] = 0;
     current_guest_graphics_pipeline_ = VK_NULL_HANDLE;
     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
     current_external_compute_pipeline_ = VK_NULL_HANDLE;

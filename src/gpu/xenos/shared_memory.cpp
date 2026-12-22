@@ -426,6 +426,11 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
     }
   }
   if (all_valid) {
+    for (size_t i = 0; i < count; ++i) {
+      if (ranges[i].second) {
+        OnRangeRequested(ranges[i].first, ranges[i].second);
+      }
+    }
     return true;
   }
 
@@ -458,7 +463,13 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
   }
   merged_ranges_.resize(merged_write + 1);
 
-  return UploadMergedRanges(merged_ranges_.data(), merged_ranges_.size(), count);
+  if (!UploadMergedRanges(merged_ranges_.data(), merged_ranges_.size(), count)) {
+    return false;
+  }
+  for (const auto& merged_range : merged_ranges_) {
+    OnRangeRequested(merged_range.first, merged_range.second);
+  }
+  return true;
 }
 
 bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t merged_count,
@@ -559,10 +570,15 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
     return false;
   }
   if (AreAllPagesValidUnlocked(start, length)) {
+    OnRangeRequested(start, length);
     return true;
   }
   const std::pair<u32, u32> range(start, length);
-  return UploadMergedRanges(&range, 1, 1);
+  if (!UploadMergedRanges(&range, 1, 1)) {
+    return false;
+  }
+  OnRangeRequested(start, length);
+  return true;
 }
 
 PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_range) {

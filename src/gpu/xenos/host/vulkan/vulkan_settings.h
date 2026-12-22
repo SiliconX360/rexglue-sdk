@@ -89,6 +89,9 @@ class VulkanSettings : public SettingOwner {
   REX_SETTING(bool, prefer_fill_mode_non_solid, true,
               "Prefer physical devices supporting fillModeNonSolid when selecting automatically",
               kInitOnly);
+  REX_SETTING(bool, defer_shared_memory_uploads, true,
+              "Hoist safe shared-memory buffer uploads ahead of the active render pass",
+              kInitOnly);
 };
 
 }  // namespace rex::gpu::vulkan

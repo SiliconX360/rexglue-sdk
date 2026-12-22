@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -153,6 +154,7 @@ bool VulkanSharedMemory::Initialize() {
 
   last_usage_ = Usage::kTransferDestination;
   last_written_range_ = std::make_pair<u32, u32>(0, 0);
+  page_render_pass_stamps_.assign(GetPageCount(), 0);
 
   upload_buffer_pool_ = std::make_unique<gpu::vulkan::VulkanUploadBufferPool>(
       vulkan_device, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -174,6 +176,7 @@ void VulkanSharedMemory::Shutdown(bool from_destructor) {
     dfn.vkFreeMemory(device, memory, nullptr);
   }
   buffer_memory_.clear();
+  page_render_pass_stamps_.clear();
 
   if (!from_destructor) {
     ShutdownCommon();
@@ -192,6 +195,9 @@ void VulkanSharedMemory::Use(Usage usage, std::pair<u32, u32> written_range) {
   written_range.first = std::min(written_range.first, kBufferSize);
   written_range.second = std::min(written_range.second, kBufferSize - written_range.first);
   REX_ASSERT(usage != Usage::kRead || !written_range.second);
+  if (usage == Usage::kGuestDrawReadWrite || usage == Usage::kComputeWrite) {
+    command_processor_.MarkRenderPassUsedMemexport();
+  }
   if (last_usage_ != usage || last_written_range_.second) {
     VkPipelineStageFlags src_stage_mask, dst_stage_mask;
     VkAccessFlags src_access_mask, dst_access_mask;
@@ -254,76 +260,179 @@ bool VulkanSharedMemory::AllocateSparseHostGPUMemoryRange(u32 offset_allocations
   return true;
 }
 
+void VulkanSharedMemory::MarkRangeUsedInRenderPass(u32 start, u32 length) {
+  if (!command_processor_.IsInRenderPass() || !length || start >= kBufferSize) {
+    return;
+  }
+  length = std::min(length, kBufferSize - start);
+  const u32 page_first = start >> GetPageSizeLog2();
+  const u32 page_last = (start + length - 1) >> GetPageSizeLog2();
+  const u32 page_limit = static_cast<u32>(page_render_pass_stamps_.size());
+  if (page_first >= page_limit) {
+    return;
+  }
+  const u32 page_end = std::min(page_last + 1, page_limit);
+  const u64 current_rp_stamp = command_processor_.GetRenderPassStamp();
+  for (u32 page = page_first; page < page_end; ++page) {
+    page_render_pass_stamps_[page] = current_rp_stamp;
+  }
+}
+
+void VulkanSharedMemory::OnRangeRequested(u32 start, u32 length) {
+  MarkRangeUsedInRenderPass(start, length);
+}
+
 bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
   REX_PROFILE_SCOPE("gpu");
   if (upload_page_ranges.empty()) {
     return true;
   }
+
+  const bool defer_uploads =
+      command_processor_.GetVulkanSettings().defer_shared_memory_uploads.Get();
+  const u64 current_rp_stamp = command_processor_.GetRenderPassStamp();
+  bool can_hoist = false;
+  if (defer_uploads && command_processor_.IsInRenderPass() &&
+      !command_processor_.DidRenderPassUseMemexport() && last_usage_ == Usage::kRead &&
+      last_written_range_.second == 0) {
+    can_hoist = true;
+    const size_t page_limit = page_render_pass_stamps_.size();
+    for (const auto& upload_range : upload_page_ranges) {
+      const u32 page_end = upload_range.first + upload_range.second;
+      if (page_end > page_limit) {
+        can_hoist = false;
+        break;
+      }
+      for (u32 page = upload_range.first; page < page_end; ++page) {
+        if (page_render_pass_stamps_[page] == current_rp_stamp) {
+          can_hoist = false;
+          break;
+        }
+      }
+      if (!can_hoist) {
+        break;
+      }
+    }
+  }
+
+  DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+  const VkDeviceSize barrier_offset =
+      static_cast<VkDeviceSize>(upload_page_ranges.front().first) << GetPageSizeLog2();
+  const VkDeviceSize barrier_size =
+      static_cast<VkDeviceSize>(upload_page_ranges.back().first + upload_page_ranges.back().second -
+                                upload_page_ranges.front().first)
+      << GetPageSizeLog2();
+
+  auto emit_copies = [&]() -> bool {
+    u64 submission_current = command_processor_.GetCurrentSubmission();
+    bool successful = true;
+    upload_regions_.clear();
+    VkBuffer upload_buffer_previous = VK_NULL_HANDLE;
+    for (auto upload_range : upload_page_ranges) {
+      u32 upload_range_start = upload_range.first;
+      u32 upload_range_length = upload_range.second;
+      while (upload_range_length) {
+        VkBuffer upload_buffer;
+        VkDeviceSize upload_buffer_offset, upload_buffer_size;
+        u8* upload_buffer_mapping = upload_buffer_pool_->RequestPartial(
+            submission_current, upload_range_length << GetPageSizeLog2(),
+            static_cast<size_t>(1) << GetPageSizeLog2(), upload_buffer, upload_buffer_offset,
+            upload_buffer_size);
+        if (upload_buffer_mapping == nullptr) {
+          REXGPU_ERROR("Shared memory: Failed to get a Vulkan upload buffer");
+          successful = false;
+          break;
+        }
+        MarkRangeValid(upload_range_start << GetPageSizeLog2(),
+                       static_cast<u32>(upload_buffer_size), false);
+        const u8* upload_source =
+            GetPhysicalForRead(GetMemory(), upload_range_start << GetPageSizeLog2(),
+                               static_cast<u32>(upload_buffer_size));
+        if (!upload_source) {
+          successful = false;
+          break;
+        }
+        std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
+        if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
+          REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
+          command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
+                                         static_cast<u32>(upload_regions_.size()),
+                                         upload_regions_.data());
+          upload_regions_.clear();
+        }
+        upload_buffer_previous = upload_buffer;
+        VkBufferCopy& upload_region = upload_regions_.emplace_back();
+        upload_region.srcOffset = upload_buffer_offset;
+        upload_region.dstOffset = static_cast<VkDeviceSize>(upload_range_start)
+                                  << GetPageSizeLog2();
+        upload_region.size = upload_buffer_size;
+        u32 upload_buffer_pages = static_cast<u32>(upload_buffer_size >> GetPageSizeLog2());
+        upload_range_start += upload_buffer_pages;
+        upload_range_length -= upload_buffer_pages;
+      }
+      if (!successful) {
+        break;
+      }
+    }
+    if (!upload_regions_.empty()) {
+      REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
+      command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
+                                     static_cast<u32>(upload_regions_.size()),
+                                     upload_regions_.data());
+      upload_regions_.clear();
+    }
+    return successful;
+  };
+
+  if (can_hoist) {
+    VkPipelineStageFlags read_stage_mask;
+    VkAccessFlags read_access_mask;
+    GetUsageMasks(Usage::kRead, read_stage_mask, read_access_mask);
+
+    DeferredCommandBuffer::PrePassScope pre_pass(command_buffer);
+
+    VkBufferMemoryBarrier pre_barrier = {};
+    pre_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    pre_barrier.srcAccessMask = read_access_mask | VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre_barrier.buffer = buffer_;
+    pre_barrier.offset = barrier_offset;
+    pre_barrier.size = barrier_size;
+    command_buffer.CmdVkPipelineBarrier(read_stage_mask, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                        nullptr, 1, &pre_barrier, 0, nullptr);
+
+    const bool successful = emit_copies();
+
+    VkBufferMemoryBarrier post_barrier = {};
+    post_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    post_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post_barrier.dstAccessMask =
+        read_access_mask | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    post_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post_barrier.buffer = buffer_;
+    post_barrier.offset = barrier_offset;
+    post_barrier.size = barrier_size;
+    command_buffer.CmdVkPipelineBarrier(
+        VK_PIPELINE_STAGE_TRANSFER_BIT, read_stage_mask | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0,
+        0, nullptr, 1, &post_barrier, 0, nullptr);
+
+    for (const auto& upload_range : upload_page_ranges) {
+      const u32 page_end = upload_range.first + upload_range.second;
+      for (u32 page = upload_range.first; page < page_end; ++page) {
+        page_render_pass_stamps_[page] = current_rp_stamp;
+      }
+    }
+    return successful;
+  }
+
   // The ranges are sorted, so front and back bound the barrier.
   Use(Usage::kTransferDestination,
-      std::make_pair(upload_page_ranges.front().first << GetPageSizeLog2(),
-                     (upload_page_ranges.back().first + upload_page_ranges.back().second -
-                      upload_page_ranges.front().first)
-                         << GetPageSizeLog2()));
+      std::make_pair(static_cast<u32>(barrier_offset), static_cast<u32>(barrier_size)));
   command_processor_.SubmitBarriers(true);
-  DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
-  u64 submission_current = command_processor_.GetCurrentSubmission();
-  bool successful = true;
-  upload_regions_.clear();
-  VkBuffer upload_buffer_previous = VK_NULL_HANDLE;
-  for (auto upload_range : upload_page_ranges) {
-    u32 upload_range_start = upload_range.first;
-    u32 upload_range_length = upload_range.second;
-    while (upload_range_length) {
-      VkBuffer upload_buffer;
-      VkDeviceSize upload_buffer_offset, upload_buffer_size;
-      u8* upload_buffer_mapping = upload_buffer_pool_->RequestPartial(
-          submission_current, upload_range_length << GetPageSizeLog2(),
-          static_cast<size_t>(1) << GetPageSizeLog2(), upload_buffer, upload_buffer_offset,
-          upload_buffer_size);
-      if (upload_buffer_mapping == nullptr) {
-        REXGPU_ERROR("Shared memory: Failed to get a Vulkan upload buffer");
-        successful = false;
-        break;
-      }
-      MarkRangeValid(upload_range_start << GetPageSizeLog2(), static_cast<u32>(upload_buffer_size),
-                     false);
-      const u8* upload_source =
-          GetPhysicalForRead(GetMemory(), upload_range_start << GetPageSizeLog2(),
-                             static_cast<u32>(upload_buffer_size));
-      if (!upload_source) {
-        successful = false;
-        break;
-      }
-      std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
-      if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
-        REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
-        command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
-                                       static_cast<u32>(upload_regions_.size()),
-                                       upload_regions_.data());
-        upload_regions_.clear();
-      }
-      upload_buffer_previous = upload_buffer;
-      VkBufferCopy& upload_region = upload_regions_.emplace_back();
-      upload_region.srcOffset = upload_buffer_offset;
-      upload_region.dstOffset = static_cast<VkDeviceSize>(upload_range_start) << GetPageSizeLog2();
-      upload_region.size = upload_buffer_size;
-      u32 upload_buffer_pages = static_cast<u32>(upload_buffer_size >> GetPageSizeLog2());
-      upload_range_start += upload_buffer_pages;
-      upload_range_length -= upload_buffer_pages;
-    }
-    if (!successful) {
-      break;
-    }
-  }
-  if (!upload_regions_.empty()) {
-    REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
-    command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
-                                   static_cast<u32>(upload_regions_.size()),
-                                   upload_regions_.data());
-    upload_regions_.clear();
-  }
-  return successful;
+  return emit_copies();
 }
 
 void VulkanSharedMemory::GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_mask,

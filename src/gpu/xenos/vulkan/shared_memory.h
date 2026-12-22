@@ -53,10 +53,14 @@ class VulkanSharedMemory : public SharedMemory {
 
   VkBuffer GetBuffer() const { return buffer_; }
 
+  void MarkRangeUsedInRenderPass(u32 start, u32 length);
+
  protected:
   bool AllocateSparseHostGPUMemoryRange(u32 offset_allocations, u32 length_allocations) override;
 
   bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) override;
+
+  void OnRangeRequested(u32 start, u32 length) override;
 
  private:
   void GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_mask,
@@ -75,6 +79,7 @@ class VulkanSharedMemory : public SharedMemory {
 
   std::unique_ptr<gpu::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
   std::vector<VkBufferCopy> upload_regions_;
+  std::vector<u64> page_render_pass_stamps_;
 };
 
 }  // namespace rex::gpu::vulkan

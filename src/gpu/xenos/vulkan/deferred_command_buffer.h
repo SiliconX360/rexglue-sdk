@@ -33,6 +33,27 @@ class DeferredCommandBuffer {
   void Reset();
   void Execute(VkCommandBuffer command_buffer);
 
+  void BeginRenderPassStream();
+  void EndRenderPassStream();
+  void AppendFrom(DeferredCommandBuffer& other);
+
+  /** Temporarily routes commands to the pre-pass stream while a render pass is active. */
+  class PrePassScope {
+   public:
+    explicit PrePassScope(DeferredCommandBuffer& command_buffer)
+        : command_buffer_(command_buffer),
+          was_recording_render_pass_(command_buffer.recording_render_pass_) {
+      command_buffer_.recording_render_pass_ = false;
+    }
+    ~PrePassScope() { command_buffer_.recording_render_pass_ = was_recording_render_pass_; }
+    PrePassScope(const PrePassScope&) = delete;
+    PrePassScope& operator=(const PrePassScope&) = delete;
+
+   private:
+    DeferredCommandBuffer& command_buffer_;
+    bool was_recording_render_pass_;
+  };
+
   // render_pass_begin->pNext must be null.
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
                             VkSubpassContents contents) {
@@ -578,6 +599,8 @@ class DeferredCommandBuffer {
 
   /** uintmax_t elements give uint64_t and pointer alignment to all structures. */
   Stream command_stream_;
+  Stream render_pass_stream_;
+  bool recording_render_pass_ = false;
 };
 
 }  // namespace rex::gpu::vulkan

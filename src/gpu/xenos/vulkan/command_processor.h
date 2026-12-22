@@ -152,6 +152,11 @@ class VulkanCommandProcessor : public CommandProcessor {
     return deferred_command_buffer_;
   }
 
+  bool IsInRenderPass() const { return in_render_pass_; }
+  u64 GetRenderPassStamp() const { return render_pass_stamp_; }
+  bool DidRenderPassUseMemexport() const { return render_pass_used_memexport_; }
+  void MarkRenderPassUsedMemexport() { render_pass_used_memexport_ = true; }
+
   bool IsSubmissionOpen() const { return submission_open_; }
   u64 GetCurrentSubmission() const {
     return submission_completed_ + static_cast<u64>(submissions_in_flight_fences_.size()) + 1;
@@ -787,6 +792,9 @@ class VulkanCommandProcessor : public CommandProcessor {
    */
   VkImageView current_transfer_dest_view_ = VK_NULL_HANDLE;
   bool in_render_pass_ = false;
+  u64 render_pass_stamp_ = 0;
+  bool render_pass_used_memexport_ = false;
+  u64 render_pass_vfetch_stamped_[2] = {};
 
   /** Exactly one of the title and external graphics pipelines is bound, the other is null. */
   VkPipeline current_guest_graphics_pipeline_;
